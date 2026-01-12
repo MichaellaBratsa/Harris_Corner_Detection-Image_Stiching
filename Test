@@ -1,0 +1,270 @@
+import cv2
+import matplotlib
+import numpy as np
+from matplotlib import pyplot as plt
+from scipy.spatial import KDTree
+
+matplotlib.use('TkAgg')
+
+
+import numpy as np
+import cv2
+
+def ransac(src_points, dst_points, ransac_reproj_threshold=2, max_iters=500, inlier_ratio=0.8):
+    """
+    Estimate the homography transformation using the RANSAC algorithm, while identifying inlier correspondences.
+
+    :param src_points: numpy.array(float), coordinates of points in the source image
+    :param dst_points: numpy.array(float), coordinates of points in the destination image
+    :param ransac_reproj_threshold: float, maximum reprojection error allowed to classify a point pair as an inlier
+    :param max_iters: int, maximum number of RANSAC iterations
+    :param inlier_ratio: float, the desired ratio of inliers to total correspondences
+
+    :return: H: numpy.array(float), the estimated homography matrix using linear least-squares
+             mask: numpy.array(uint8), mask indicating the inlier correspondences
+    """
+    # Checks
+    assert len(src_points) == len(dst_points), "Source and destination points must have the same length"
+    assert ransac_reproj_threshold >= 0, "RANSAC reprojection threshold must be non-negative"
+    assert max_iters >= 0, "Maximum RANSAC iterations must be non-negative"
+    assert 0 <= inlier_ratio <= 1, "Inlier ratio must be between 0 and 1 (inclusive)"
+
+    # Convert points to numpy arrays if not already
+    src_points = np.asarray(src_points, dtype=np.float32)
+    dst_points = np.asarray(dst_points, dtype=np.float32)
+
+    # Number of correspondences
+    n_points = src_points.shape[0]
+
+    # Best model variables
+    best_H = None
+    best_mask = np.zeros(n_points, dtype=np.uint8)
+    max_inliers = 0
+
+    for _ in range(max_iters):
+        # Step 1: Random sampling of 4 point correspondences
+        indices = np.random.choice(n_points, 4, replace=False)
+        sample_src = src_points[indices]
+        sample_dst = dst_points[indices]
+
+        # Step 2: Compute homography using the sampled points
+        H = cv2.getPerspectiveTransform(sample_src, sample_dst)
+
+        # Step 3: Project all source points using H
+        src_homogeneous = np.hstack([src_points, np.ones((n_points, 1), dtype=np.float32)])
+        projected = np.dot(H, src_homogeneous.T).T  # Shape (n_points, 3)
+        projected /= projected[:, [2]]  # Normalize by third coordinate
+        projected_pts = projected[:, :2]
+
+        # Step 4: Compute errors and inlier mask
+        errors = np.linalg.norm(projected_pts - dst_points, axis=1)
+        inlier_mask = (errors <= ransac_reproj_threshold).astype(np.uint8)
+        inliers_count = np.sum(inlier_mask)
+
+        # Step 5: Update best model if more inliers are found
+        if inliers_count > max_inliers:
+            max_inliers = inliers_count
+            best_H = H
+            best_mask = inlier_mask
+
+            # Early stopping if sufficient inliers are found
+            if inliers_count >= inlier_ratio * n_points:
+                break
+
+    return best_H, best_mask
+
+def final_homography_from_inliers(src_points, dst_points, mask):
+    """
+    Compute the final homography using a linear least-squares method from the inliers.
+
+    :param src_points: numpy.array(float), coordinates of points in the source image
+    :param dst_points: numpy.array(float), coordinates of points in the destination image
+    :param mask: numpy.array(uint8), binary mask indicating the inlier correspondences
+
+    :return: H_final: numpy.array(float), refined homography matrix using least squares
+    """
+    # Extract inliers
+    inlier_idx = np.where(mask.ravel() == 1)[0]
+
+    src_inliers = src_points[inlier_idx]
+    dst_inliers = dst_points[inlier_idx]
+    N = src_inliers.shape[0]
+
+    A = []
+    B = []
+
+    for i in range(N):
+        x, y = src_inliers[i]
+        xp, yp = dst_inliers[i]
+
+        A.append([x, y, 1, 0, 0, 0, -x * xp, -y * xp])
+        A.append([0, 0, 0, x, y, 1, -x * yp, -y * yp])
+        B.append(xp)
+        B.append(yp)
+
+    A = np.array(A)
+    B = np.array(B)
+
+    h = np.linalg.pinv(A).dot(B).flatten()
+
+    H_refined = np.array(([h[0], h[1], h[2],
+                           h[3], h[4], h[5],
+                           h[6], h[7], 1])).reshape(3, 3)
+
+    return H_refined
+
+def main():
+    img = []
+    gray_images = []
+
+    # Load images and store them in a list
+    img.append(cv2.imread('data/panoramas/pano_1.jpg'))
+    img.append(cv2.imread('data/panoramas/pano_2.jpg'))
+    img.append(cv2.imread('data/panoramas/pano_3.jpg'))
+    img.append(cv2.imread('data/panoramas/pano_4.jpg'))
+    img.append(cv2.imread('data/panoramas/pano_5.jpg'))
+
+
+    i = 1
+    for image in img:
+        plt.subplot(1, 5, i)
+        plt.imshow(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+        plt.title("Image " + str(i))
+        plt.axis('off')
+        i += 1
+
+    plt.figure()
+
+    for image in img:
+        gray_images.append(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+
+    i = 1
+    for gray_image in gray_images:
+        plt.subplot(1, 5, i)  # Adjust this depending on how many images you have
+        plt.imshow(gray_image, cmap='gray')  # Add cmap='gray' for grayscale display
+        plt.title("Image " + str(i))
+        plt.axis('off')
+        i += 1
+
+    plt.figure()
+
+    # for i in range(len(gray_images)):
+    #     sift = cv2.SIFT.create()
+    #
+    #     keypoints, descriptors = sift.detectAndCompute(gray_images[i], None)
+    #     kp.append(keypoints)
+    #     des.append(descriptors)
+    #
+    #     # Draw keypoints
+    #     img_with_kp = cv2.drawKeypoints(img[i], keypoints, None)
+    #     img_keypoints.append(img_with_kp)
+    #
+    # i = 1
+    # for img in img_keypoints:
+    #     plt.subplot(1, 5, i)
+    #     plt.imshow(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    #     plt.title("Image " + str(i))
+    #     plt.axis('off')
+    #     i += 1
+    #
+    # plt.figure()
+    #
+    #
+    # bf = cv2.BFMatcher()
+    # for i in range(len(gray_images) - 1):
+    #     matches = bf.knnMatch(des[i], des[i + 1], k=2)
+    #
+    #     good = []
+    #     for m, n in matches:
+    #         if m.distance < 0.75 * n.distance:
+    #             good.append([m])
+    #
+    #     good_matches.append(good)
+    #
+    #     # Draw matches
+    #     img_match = cv2.drawMatchesKnn(
+    #         gray_images[i], kp[i], gray_images[i + 1], kp[i + 1], good, None, flags=2)
+    #     img_matches.append(img_match)
+    #
+    # i = 1
+    # for img in img_matches:
+    #     plt.subplot(2, 2, i)
+    #     plt.imshow(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    #     plt.title("Check " + str(i))
+    #     plt.axis('off')
+    #     i += 1
+    # plt.figure()
+
+    panorama = img[0]
+
+    for i in range(len(img) - 1):
+        img1 = panorama
+        img2 = img[i + 1]
+
+        img1_gray = cv2.cvtColor(img1, cv2.COLOR_BGR2GRAY)
+        img2_gray = cv2.cvtColor(img2, cv2.COLOR_BGR2GRAY)
+
+        sift = cv2.SIFT.create()
+
+        kp1, des1 = sift.detectAndCompute(img1_gray, None)
+        kp2, des2 = sift.detectAndCompute(img2_gray, None)
+
+        img_keypoints1 = np.empty(img1.shape, dtype=np.uint8)
+        cv2.drawKeypoints(img1, kp1, img_keypoints1)
+        img_keypoints2 = np.empty(img2.shape, dtype=np.uint8)
+        cv2.drawKeypoints(img2, kp2, img_keypoints2)
+
+        bf = cv2.BFMatcher()
+        matches = bf.knnMatch(des1, des2, k=2)
+
+        good = []
+        for m, n in matches:
+            if m.distance < 0.75 * n.distance:
+                good.append([m])
+
+        img_matches = np.empty((max(img1.shape[0], img2.shape[0]), img1.shape[1] + img2.shape[1], 3),
+                               dtype=np.uint8)
+        cv2.drawMatchesKnn(img1, kp1, img2, kp2, outImg=img_matches, matches1to2=good, flags=2)
+
+        src = np.float32([kp1[g[0].queryIdx].pt for g in good])
+        dst = np.float32([kp2[g[0].trainIdx].pt for g in good])
+
+        print("Check: ", src.dtype, dst.dtype)
+
+        # ransac_reprojection_threshold, max_iters = 1.0, 1000
+        # H, masked = cv2.findHomography(srcPoints= src, dstPoints = dst, method = cv2.RANSAC,
+        # ransacReprojThreshold = ransac_reprojection_threshold, maxIters = max_iters)
+
+        H, masked = ransac(src, dst, 1, 1000)
+
+        # H = final_homography_from_inliers(src, dst, masked)
+
+        H = np.array(H, dtype=np.float32)
+
+        img_inliers = np.empty((max(img1.shape[0], img2.shape[0]), img1.shape[1] + img2.shape[1], 3), dtype=np.uint8)
+        good = np.array(good)
+        inliers = good[np.where(np.squeeze(masked) == 1)[0]]
+        cv2.drawMatchesKnn(img1, kp1, img2, kp2, outImg=img_inliers, matches1to2=inliers, flags=2)
+
+        panorama_height = np.maximum(img1.shape[0], img2.shape[0])
+        panorama_width = img1.shape[1] + img2.shape[1]
+        panorama = np.zeros((panorama_height, panorama_width, 3), dtype=np.uint8)
+        panorama[0:img1.shape[0], 0:img1.shape[1]] = img1
+        warped_img = cv2.warpPerspective(img2, H, (panorama_width, panorama_height), flags=cv2.WARP_INVERSE_MAP)
+
+        # Blending
+        temp_panorama = np.round(0.5 * panorama + 0.5 * warped_img).astype(np.uint8)
+        temp_panorama[warped_img == [0, 0, 0]] = panorama[warped_img == [0, 0, 0]]
+        temp_panorama[panorama == [0, 0, 0]] = warped_img[panorama == [0, 0, 0]]
+        panorama = temp_panorama.copy()
+
+    plt.subplot(1, 1, 1)
+    plt.imshow(cv2.cvtColor(panorama, cv2.COLOR_BGR2RGB))
+    plt.title("Image")
+    plt.axis('off')
+    plt.figure()
+    plt.show()
+
+
+if __name__ == "__main__":
+    main()
